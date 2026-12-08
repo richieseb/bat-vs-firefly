@@ -4,7 +4,7 @@ Nature Inspired Computing (NIC) project. An interactive **Plotly Dash** dashboar
 the **Bat Algorithm (BA)** and the **Firefly Algorithm (FA)** on standard benchmark functions,
 with a live 2D simulation and a statistical comparison.
 
-**Live demo:** _add your Render link here_
+**Live demo:** https://bat-vs-firefly-1.onrender.com/
 
 ![Simulation](screenshots/simulation.png)
 
