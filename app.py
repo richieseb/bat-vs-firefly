@@ -8,13 +8,15 @@ Both algorithms work in a normalised search space [0, 1]^d (mapped to each bench
 bounds only when the function is evaluated), and both get the same number of function
 evaluations: population x (iterations + 1).
 """
+import threading
 import time
 import traceback
+import uuid
 from functools import wraps
 
 import numpy as np
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, State, dash_table, dcc, html, no_update
+from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update
 from scipy.stats import mannwhitneyu
 
 # ===================================================================== 1. BENCHMARKS ==
@@ -293,7 +295,8 @@ main = html.Div([
         num("bench-iters", "Iterations", 200, 5, 1000, 1, "90px"),
         html.Button("Run comparison", id="bench-run", n_clicks=0, style=btn),
     ], style=row),
-    dcc.Loading(html.Div(id="bench-summary", children="Press Run comparison.")),
+    html.Div(id="bench-progress"),
+    html.Div(id="bench-summary", children="Press Run comparison."),
     html.Div([html.Label("Show charts for: ", style={"marginRight": "8px"}),
               dcc.Dropdown(id="bench-func", options=[], clearable=False, style={"width": "180px"})],
              style={"display": "flex", "alignItems": "center", "margin": "12px 0"}),
@@ -301,6 +304,8 @@ main = html.Div([
               dcc.Graph(id="g-box", figure=empty_fig(), style={"width": "50%"})], style={"display": "flex"}),
     dcc.Graph(id="g-time", figure=empty_fig()),
     dcc.Store(id="bench-store"),
+    dcc.Store(id="bench-job"),
+    dcc.Interval(id="bench-timer", interval=1000, disabled=True),
 ], style={"flex": 1, "padding": "15px 25px", "minWidth": 0})
 
 app.layout = html.Div([sidebar, main], style={"display": "flex", "fontFamily": "sans-serif"})
@@ -346,42 +351,10 @@ def sci(v):
     return f"{v:.3e}"
 
 
-@app.callback(Output("bench-summary", "children"), Output("bench-store", "data"),
-              Output("bench-func", "options"), Output("bench-func", "value"),
-              Input("bench-run", "n_clicks"), State("bench-funcs", "value"), State("bench-dim", "value"),
-              State("bench-runs", "value"), State("bench-pop", "value"), State("bench-iters", "value"),
-              *PARAM_STATES, prevent_initial_call=True)
-@guarded(4)
-def benchmark(_, funcs, dim, runs, pop, iters, *pv):
-    P = read_params(pv)
-    funcs = [f for f in (funcs or []) if f in FUNCS] or list(FUNCS)
-    dim, runs = int(clamp(dim or 10, 2, 100)), int(clamp(runs or 20, 3, 100))
-    pop, iters = int(clamp(pop or 30, 4, 300)), int(clamp(iters or 200, 5, 1000))
+JOBS = {}  # job_id -> progress/result dict (kept in server memory; run gunicorn with ONE worker)
 
-    res = {}
-    for fname in funcs:
-        prob = Problem(fname, dim)
-        entry = {}
-        for a in ALGOS:
-            H, fin, tt = [], [], []
-            for r in range(runs):
-                rng = np.random.default_rng(10_000 + r)
-                t0 = time.perf_counter()
-                b, h, _ = run_algo(a, prob, pop, iters, rng, P)
-                tt.append(time.perf_counter() - t0)
-                H.append(h)
-                fin.append(float(b))
-            H = np.array(H)
-            entry[a] = {"med": np.median(H, 0).tolist(), "q1": np.percentile(H, 25, 0).tolist(),
-                        "q3": np.percentile(H, 75, 0).tolist(), "final": fin, "time": tt}
-        try:
-            p = float(mannwhitneyu(entry["Bat"]["final"], entry["Firefly"]["final"],
-                                   alternative="two-sided").pvalue)
-        except ValueError:  # all values identical
-            p = 1.0
-        entry["p"] = p
-        res[fname] = entry
 
+def build_summary(res, funcs, dim, runs, pop, iters):
     rows, wins = [], {"Bat": 0, "Firefly": 0, "Tie": 0}
     for fname in funcs:
         e = res[fname]
@@ -398,7 +371,7 @@ def benchmark(_, funcs, dim, runs, pop, iters, *pv):
                f"Firefly wins {wins['Firefly']}, Bat wins {wins['Bat']}, ties {wins['Tie']}. "
                f"Average runtime per run: Bat {tb:.3f} s, Firefly {tf:.3f} s "
                f"(Firefly is {tf / tb:.1f}x slower).")
-    summary = html.Div([
+    return html.Div([
         html.P(f"Setting: dimension {dim}, {runs} independent runs, population {pop}, "
                f"{iters} iterations ({pop * (iters + 1)} evaluations per run)."),
         dash_table.DataTable(rows, [{"name": c, "id": c} for c in rows[0]],
@@ -410,8 +383,92 @@ def benchmark(_, funcs, dim, runs, pop, iters, *pv):
                                   "backgroundColor": COL["Bat"], "color": "white"}]),
         html.P(overall, style={"fontWeight": "bold", "marginTop": "8px"}),
     ])
-    data = {"cfg": {"pop": pop, "iters": iters}, "res": res}
-    return summary, data, [{"label": f, "value": f} for f in funcs], funcs[0]
+
+
+def benchmark_worker(job, funcs, dim, runs, pop, iters, P):
+    """Runs in a background thread so the web request returns immediately."""
+    try:
+        res = {}
+        for fname in funcs:
+            job["current"] = fname
+            prob = Problem(fname, dim)
+            entry = {}
+            for a in ALGOS:
+                H, fin, tt = [], [], []
+                for r in range(runs):
+                    rng = np.random.default_rng(10_000 + r)
+                    t0 = time.perf_counter()
+                    b, h, _ = run_algo(a, prob, pop, iters, rng, P)
+                    tt.append(time.perf_counter() - t0)
+                    H.append(h)
+                    fin.append(float(b))
+                    job["done"] += 1
+                H = np.array(H)
+                entry[a] = {"med": np.median(H, 0).tolist(), "q1": np.percentile(H, 25, 0).tolist(),
+                            "q3": np.percentile(H, 75, 0).tolist(), "final": fin, "time": tt}
+            try:
+                p = float(mannwhitneyu(entry["Bat"]["final"], entry["Firefly"]["final"],
+                                       alternative="two-sided").pvalue)
+            except ValueError:  # all values identical
+                p = 1.0
+            entry["p"] = p
+            res[fname] = entry
+        job["result"] = {"res": res, "funcs": funcs, "dim": dim, "runs": runs, "pop": pop, "iters": iters}
+    except Exception:
+        job["error"] = traceback.format_exc()
+    job["finished"] = True
+
+
+def progress_div(done, total, current):
+    pct = int(100 * done / max(total, 1))
+    return html.Div([
+        html.Div(f"Running... {pct}%  (now: {current or 'starting'})", style={"marginBottom": "4px"}),
+        html.Div(html.Div(style={"width": f"{pct}%", "height": "100%", "background": COL["Firefly"]}),
+                 style={"width": "100%", "maxWidth": "500px", "height": "14px", "background": "#ddd",
+                        "borderRadius": "7px", "overflow": "hidden"}),
+    ], style={"margin": "10px 0"})
+
+
+@app.callback(Output("bench-progress", "children"), Output("bench-summary", "children"),
+              Output("bench-store", "data"), Output("bench-func", "options"), Output("bench-func", "value"),
+              Output("bench-timer", "disabled"), Output("bench-job", "data"),
+              Input("bench-run", "n_clicks"), Input("bench-timer", "n_intervals"),
+              State("bench-funcs", "value"), State("bench-dim", "value"), State("bench-runs", "value"),
+              State("bench-pop", "value"), State("bench-iters", "value"), State("bench-job", "data"),
+              *PARAM_STATES, prevent_initial_call=True)
+@guarded(7)
+def benchmark_controller(_clicks, _ticks, funcs, dim, runs, pop, iters, job_id, *pv):
+    keep = no_update
+    if ctx.triggered_id == "bench-run":  # ---- start a new background job
+        P = read_params(pv)
+        funcs = [f for f in (funcs or []) if f in FUNCS] or list(FUNCS)
+        dim, runs = int(clamp(dim or 10, 2, 100)), int(clamp(runs or 20, 3, 100))
+        pop, iters = int(clamp(pop or 30, 4, 300)), int(clamp(iters or 200, 5, 1000))
+        job = {"done": 0, "total": len(funcs) * len(ALGOS) * runs, "current": "", "finished": False,
+               "result": None, "error": None}
+        new_id = uuid.uuid4().hex
+        JOBS[new_id] = job
+        while len(JOBS) > 20:
+            JOBS.pop(next(iter(JOBS)))
+        threading.Thread(target=benchmark_worker, args=(job, funcs, dim, runs, pop, iters, P),
+                         daemon=True).start()
+        return progress_div(0, job["total"], ""), "", None, [], None, False, new_id
+
+    # ---- timer tick: report progress, or deliver the finished result
+    job = JOBS.get(job_id)
+    if job is None:
+        return "Job not found (the server may have restarted). Please press Run comparison again.", keep, keep, keep, keep, True, keep
+    if job["error"]:
+        err = html.Div([html.H4("The benchmark failed. Send a screenshot of this box:", style={"color": "crimson"}),
+                        html.Pre(job["error"], style={"whiteSpace": "pre-wrap", "background": "#fee", "padding": "8px"})])
+        return err, keep, keep, keep, keep, True, keep
+    if not job["finished"]:
+        return progress_div(job["done"], job["total"], job["current"]), keep, keep, keep, keep, False, keep
+    r = job["result"]
+    summary = build_summary(r["res"], r["funcs"], r["dim"], r["runs"], r["pop"], r["iters"])
+    data = {"cfg": {"pop": r["pop"], "iters": r["iters"]}, "res": r["res"]}
+    opts = [{"label": f, "value": f} for f in r["funcs"]]
+    return "", summary, data, opts, r["funcs"][0], True, keep
 
 
 @app.callback(Output("g-conv", "figure"), Output("g-box", "figure"), Output("g-time", "figure"),
