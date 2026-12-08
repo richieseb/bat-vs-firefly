@@ -66,7 +66,7 @@ Open http://127.0.0.1:8050.
 ## Deployment
 Deployed on Render as a Python web service.
 - Build command: `pip install -r requirements.txt`
-- Start command: `gunicorn app:server --timeout 300`
+- Start command: `gunicorn app:server --workers 1 --threads 4 --timeout 120`
 
 ## Project structure
 ```
